@@ -1244,6 +1244,8 @@ def generate(
             output_classes.append(room_types)
 
     out_dict = {"room": outputs, "labels": output_classes}
+    if poly2seq:
+        out_dict["gen_out"] = pred_corners  # raw token sequences (for predict.py --save_sem_attn)
     return out_dict
 
 

@@ -21,6 +21,7 @@ from util.plot_utils import (CC5K_LABEL, S3D_LABEL, auto_crop_whitespace, osm_la
                               plot_semantic_rich_floorplan_opencv)
 
 from datasets import get_dataset_class_labels
+from datasets.poly_data import TokenType
 
 class ImageDataset(Dataset):
     def __init__(self, image_paths, num_image_channels=3, transform=None):
@@ -211,6 +212,9 @@ def get_args_parser():
     )
     parser.add_argument("--plot_gt", default=False, type=bool, help="plot ground truth floorplan")
     parser.add_argument("--save_pred", action="store_true", help="save_pred")
+    parser.add_argument("--save_sem_attn", action="store_true",
+                        help="with --sem_attn: save each image's semantic attention (<name>_sem_attn.npz) and a plot "
+                             "of what the largest shapes attend to (<name>_sem_attn.png)")
     parser.add_argument("--min_poly_area", type=float, default=OSM_MIN_POLY_AREA,
                         help="osm: drop predicted polygons smaller than this (px^2); --line_classes are kept")
     parser.add_argument("--line_classes", type=int, nargs="*", default=[],
@@ -264,6 +268,62 @@ def get_image_paths_from_directory(directory_path):
                 paths.append(file_path)
 
     return paths
+
+
+def sem_attn_shapes(seq):
+    """Token positions and corners of each shape in a generated sequence (corners are [x, y] lists in 0-1,
+    shapes end at a separator; tokens after the first <eos> are padding)."""
+    shapes, idx, pts = [], [], []
+    for k, t in enumerate(seq):
+        if isinstance(t, list):
+            idx.append(k)
+            pts.append(t)
+        elif t == TokenType.eos.value:
+            break
+        elif t == TokenType.sep.value and idx:
+            shapes.append((idx, np.array(pts)))
+            idx, pts = [], []
+    if idx:
+        shapes.append((idx, np.array(pts)))
+    return shapes
+
+
+def save_sem_attn(w, seq, img, image_size, prefix, n_query=6):
+    """Saves <prefix>_sem_attn.npz (token attention, shape-to-shape attention, shapes) and <prefix>_sem_attn.png:
+    for each of the n_query largest shapes (black outline), every shape coloured by how much its tokens attend to it."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import PolyCollection
+
+    shapes = sem_attn_shapes(seq)
+    if not shapes:
+        return
+    # shape-to-shape attention: mean over the query shape's tokens of the attention summed over the key shape's tokens
+    S = np.array([[w[np.ix_(qi, ki)].sum(1).mean() for ki, _ in shapes] for qi, _ in shapes])
+    pts = [p * image_size for _, p in shapes]
+    np.savez(prefix + "_sem_attn.npz", token_attn=w, shape_attn=S,
+             shape_tokens=np.array([np.array(i) for i, _ in shapes], dtype=object),
+             shape_points=np.array(pts, dtype=object))
+
+    size = [np.ptp(p[:, 0]) * np.ptp(p[:, 1]) + np.hypot(*np.ptp(p, 0)) for p in pts]  # area + length, so lines count
+    queries = np.argsort(size)[::-1][:n_query]
+    base = img.permute(1, 2, 0).cpu().numpy()
+    fig, axes = plt.subplots(1, len(queries), figsize=(3.2 * len(queries), 3.4), squeeze=False)
+    for ax, q in zip(axes[0], queries):
+        ax.imshow(base, alpha=0.35)
+        polys = PolyCollection(pts, closed=True, cmap="viridis", alpha=0.75, linewidths=1.5)
+        polys.set_array(S[q])
+        polys.set_clim(0, S[q].max())
+        polys.set_facecolor("none")  # outlines only, coloured by attention (lines stay visible)
+        polys.set_edgecolor(plt.cm.viridis(S[q] / max(S[q].max(), 1e-9)))
+        ax.add_collection(polys)
+        ax.plot(*np.vstack([pts[q], pts[q][:1]]).T, color="black", lw=2.5)
+        ax.set_title(f"shape {q}: {S[q, q]:.0%} on itself", fontsize=9)
+        ax.set_axis_off()
+    fig.tight_layout()
+    fig.savefig(prefix + "_sem_attn.png", dpi=120)
+    plt.close(fig)
 
 
 def main(args):
@@ -336,6 +396,9 @@ def main(args):
 
     save_dir = os.path.join(args.output_dir, os.path.dirname(args.checkpoint).split("/")[-1])
     os.makedirs(save_dir, exist_ok=True)
+    if args.save_sem_attn:
+        assert getattr(model, "sem_attn", None) is not None, "--save_sem_attn needs a model trained with --sem_attn"
+        model.save_sem_attn = True
 
     semantics_label_mapping = label_colors = None
     if args.dataset_name == "stru3d":
@@ -465,6 +528,10 @@ def main(args):
                 cv2.imwrite(os.path.join(save_dir, "{}.png".format(fn)), image)
             else:
                 print("Warning: image is empty, skipping save.")
+
+            if args.save_sem_attn and model.last_sem_attn is not None:
+                save_sem_attn(model.last_sem_attn[j].numpy(), outputs["gen_out"][j], x[j], image_size,
+                              os.path.join(save_dir, fn))
             
             if "refinement_list" in outputs:
                 refinement_save_dir = os.path.join(save_dir, "refinement_tracks")
