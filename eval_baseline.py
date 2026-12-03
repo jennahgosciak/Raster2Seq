@@ -1,4 +1,4 @@
-"""Score the colour-threshold baseline with Raster2Seq's own loader and exactly the scoring of eval.py
+"""Score the color-threshold baseline with Raster2Seq's own loader and exactly the scoring of eval.py
 (engine.evaluate_floor) for OSM, so its results are directly comparable with the model's:
   - ground truth from build_dataset (resize/pad to --image_size, seq_len truncation, as in training / eval.py)
   - the same area filter on true and predicted shapes (engine._keep_condition, engine.OSM_MIN_POLY_AREA; lines kept)
@@ -8,7 +8,7 @@
   - averages, F1, per-label results and 95% bootstrap intervals from engine.summarize; output in the
     same format as eval.py's results.txt
 
-The colour-threshold baseline itself is predict() from baselines/color_threshold.py in the
+The color-threshold baseline itself is predict() from baselines/color_threshold.py in the
 Vectorizing-Raster-Maps repo (unchanged). It runs on the original full-size crop, and its points are
 mapped into the same resized/padded frame as the ground truth.
 
@@ -17,7 +17,7 @@ With --save_dir, also writes per-image outputs in eval.py's format, so the same 
   <id>_pred_floorplan_sem.png / <id>_gt_floorplan_sem.png (map-like label colors, as eval.py's plots)
 
 Run from the root of the Raster2Seq folder, e.g.:
-  python eval_baseline.py --dataset_root /share/garg/jrg377/coco_osm_fixed --vrm_repo ../Vectorizing-Raster-Maps --per_label
+  python eval_baseline.py --dataset_root data-path --vrm_repo ../Vectorizing-Raster-Maps --per_label
 """
 import argparse
 import json
@@ -37,7 +37,7 @@ from util.plot_utils import osm_label_colors, plot_semantic_rich_floorplan_openc
 
 
 def run_baseline(predict, file_name, name_to_id, image_size, skipped, gray=False, tol=12, join_px=12):
-    """Colour-threshold shapes for one crop, as (Nx2 points in the image_size frame, category_id).
+    """color-threshold shapes for one crop, as (Nx2 points in the (e.g., 512px), category_id).
     predict() runs on the original crop; points get the same resize + centred pad as ResizeAndPad."""
     arr = np.array(Image.open(file_name).convert("RGB"))
     h, w = arr.shape[:2]
@@ -68,7 +68,7 @@ def main():
     p.add_argument("--per_label", action="store_true", help="also report precision / recall per label")
     p.add_argument("--num_images", type=int, default=-1)
     p.add_argument("--out", default="baseline_results.json")
-    p.add_argument("--tol", type=int, default=12, help="baseline: max per-channel colour difference (0-255)")
+    p.add_argument("--tol", type=int, default=12, help="baseline: max per-channel color difference (0-255)")
     p.add_argument("--join_px", type=int, default=12, help="baseline: gap (px) bridged when rejoining landuse across roads")
     p.add_argument("--gray", action="store_true", help="grayscale crops: the baseline matches grey levels")
     p.add_argument("--save_dir", default=None, help="also save per-image predictions, scores and plots here")
@@ -85,6 +85,7 @@ def main():
 
     # Same flags build_dataset reads from main_ddp.py / eval.py.
     args = argparse.Namespace(
+        # osm dataset: what Jennah trains with
         dataset_root=a.dataset_root, dataset_name="osm", image_size=a.image_size,
         seq_len=a.seq_len, num_bins=a.num_bins, semantic_classes=a.semantic_classes,
         poly2seq=True, image_norm=False, wd_only=False, add_cls_token=False,
