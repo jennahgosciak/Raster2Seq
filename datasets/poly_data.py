@@ -53,6 +53,8 @@ class MultiPoly(Dataset):
         random_drop_rate=0.0,
         ## NEW
         geom_classes=False,
+        start_noise_prob=0.0,
+        start_noise_std=0.0,
         **kwargs,
     ):
         super(MultiPoly, self).__init__()
@@ -74,6 +76,8 @@ class MultiPoly(Dataset):
             semantic_classes=semantic_classes,
             order_type=["l2r", "r2l"][converter_version == "v3_flipped"],
             random_drop_rate=random_drop_rate,
+            start_noise_prob=start_noise_prob,
+            start_noise_std=start_noise_std,
             **kwargs,
         )
         ## NEW
@@ -408,6 +412,8 @@ class ConvertToCocoDictWithOrder_plus(ConvertToCocoDict):
         order_type="l2r",
         random_drop_rate=0.0,
         row_tolerance=None,
+        start_noise_prob=0.0,
+        start_noise_std=0.0,
         **kwargs,
     ):
         super().__init__(
@@ -429,6 +435,9 @@ class ConvertToCocoDictWithOrder_plus(ConvertToCocoDict):
         # one row (pure left-to-right order). row_tolerance sets the row height as a fraction of the image
         # (e.g. 0.08), giving reading order (rows top to bottom) at any image size; None keeps the original.
         self.row_tolerance = row_tolerance
+        # --start_noise_prob / --start_noise_std: jitter the first corner of X share of shapes in the input
+        # sequence , so the model learns how to manage a slightly wrong start
+        self.start_noise_prob, self.start_noise_std = start_noise_prob, start_noise_std
         self.tokenizer = DiscreteTokenizer(add_cls=add_cls_token, **kwargs)
 
     ## NEW
@@ -467,12 +476,21 @@ class ConvertToCocoDictWithOrder_plus(ConvertToCocoDict):
         ## NEW
         polygons_geom = [polygons_geom[i] for i in combined_indices]
 
+        # quantize polygons
+        # poly is N x 2 array of corner points in 0-1 px units
+        # quant_poly is quantized into the grid size
         quant_poly = [poly * (num_bins - 1) for poly in polygons]
+        if self.start_noise_prob > 0:  # inputs only (i.e., teacher forcing)
+            for poly in quant_poly:
+                if np.random.rand() < self.start_noise_prob:
+                    poly[0] = np.clip(poly[0] + np.random.normal(0, self.start_noise_std * (num_bins - 1), 2),
+                                      0, num_bins - 1)
         index11 = [[math.floor(p[0]) * num_bins + math.floor(p[1]) for p in poly] for poly in quant_poly]
         index21 = [[math.ceil(p[0]) * num_bins + math.floor(p[1]) for p in poly] for poly in quant_poly]
         index12 = [[math.floor(p[0]) * num_bins + math.ceil(p[1]) for p in poly] for poly in quant_poly]
         index22 = [[math.ceil(p[0]) * num_bins + math.ceil(p[1]) for p in poly] for poly in quant_poly]
 
+        # representing the input sequence
         seq11 = self.tokenizer(index11, add_bos=True, add_eos=False, dtype=torch.long)
         seq21 = self.tokenizer(index21, add_bos=True, add_eos=False, dtype=torch.long)
         seq12 = self.tokenizer(index12, add_bos=True, add_eos=False, dtype=torch.long)
@@ -480,20 +498,20 @@ class ConvertToCocoDictWithOrder_plus(ConvertToCocoDict):
             index22, add_bos=True, add_eos=False, dtype=torch.long, return_indices=True
         )
 
-        # in real values insteads
+        # in real values instead of the input token IDs -> embeddings
         target_seq = []
         token_labels = []  # 0 for <coord>, 1 for <sep>, 2 for <eos>, 3 for <cls>
 
-        for i in poly_indices:
+        for i in poly_indices: # looping through all shapes
             token_labels.extend([TokenType.coord.value] * len(polygons[i]))
-            if add_cls_token:
+            if add_cls_token: # not used
                 token_labels.append(TokenType.cls.value)  # cls token
             token_labels.append(TokenType.sep.value)  # separator token
             target_seq.extend(polygons[i])
             if add_cls_token:
                 target_seq.append([0, 0])  # padding for cls token
             target_seq.append([0, 0])  # padding for sep/end token
-        # remove last separator token
+        # remove last separator token, add eos value
         token_labels[-1] = TokenType.eos.value
 
         mask = torch.ones(self.tokenizer.seq_len, dtype=torch.bool)
@@ -659,6 +677,8 @@ def build(image_set, args):
             # additional arguments with default fallbacks
             row_tolerance=getattr(args, "row_tolerance", None),
             geom_classes=getattr(args, "geom_classes", False),
+            start_noise_prob=getattr(args, "start_noise_prob", 0.0) if image_set == "train" else 0.0,
+            start_noise_std=getattr(args, "start_noise_std", 0.0),
         )
 
     return dataset
