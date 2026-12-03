@@ -33,6 +33,8 @@ WD_INDEX = {
     "cubicasa": [9, 10],
     "waffle": [],
     "r2g": [],
+    ## NEW
+    # don't include windows and doors
     "osm": [],
 }
 
@@ -49,6 +51,7 @@ class MultiPoly(Dataset):
         poly2seq=False,
         converter_version="v1",
         random_drop_rate=0.0,
+        ## NEW
         geom_classes=False,
         start_noise_prob=0.0,
         start_noise_std=0.0,
@@ -77,6 +80,7 @@ class MultiPoly(Dataset):
             start_noise_std=start_noise_std,
             **kwargs,
         )
+        ## NEW
         self.geom_classes = geom_classes
 
     def get_image(self, path):
@@ -108,9 +112,12 @@ class MultiPoly(Dataset):
         ann_ids = coco.getAnnIds(imgIds=img_id)
         target = coco.loadAnns(ann_ids)
 
+        ## NEW
         # if lines exist in data and prediction is not semantic
-        if self.geom_classes:   # class = geometry type: 0 polygon, 1 line
+        # --geom_classes (stage 1): replace each shape's label with its geometry type
+        if self.geom_classes:
             for t in target:
+                # sets the class number ('category ID') to 1 for lines, 0 for polygons
                 t["category_id"] = int(t.get("geom_type") == "line")
 
         ### Note: here is a hack which assumes door/window have category_id 16, 17 in structured3D
@@ -230,12 +237,15 @@ class ConvertToCocoDict(object):
         record["annotations"] = target
 
         if self.augmentations is None:
+            ## NEW
             # open lines (annotation "geom_type": "line") get a fixed direction; polygons are used as stored
             for obj in target:
                 if obj.get("geom_type") == "line":
+                    # polygons have already been re-ordered
                     obj["segmentation"] = [orient_line(obj["segmentation"][0])]
             record["image"] = (1 / 255) * torch.as_tensor(np.ascontiguousarray(self._expand_image_dims(img)))
             record["instances"] = annotations_to_instances(target, (h, w), mask_format=self.mask_format)
+            ## NEW
             record["instances"].gt_is_line = torch.tensor([o.get("geom_type") == "line" for o in target], dtype=torch.bool)
         else:
             aug_input = T.AugInput(img)
@@ -253,12 +263,14 @@ class ConvertToCocoDict(object):
             # Open lines (annotation "geom_type": "line") keep their point order - resorting would splice
             # their end onto their start - and only get a fixed direction.
             for anno in annos:
+                ## NEW
                 if anno.get("geom_type") == "line":
                     anno["segmentation"][0] = orient_line(anno["segmentation"][0])
                 else:
                     anno["segmentation"][0] = resort_corners(anno["segmentation"][0])
 
             record["instances"] = annotations_to_instances(annos, (h, w), mask_format=self.mask_format)
+            ## NEW
             # per-shape open/closed flag (from the annotations' geom_type), for drawing / scoring lines open
             record["instances"].gt_is_line = torch.tensor([a.get("geom_type") == "line" for a in annos], dtype=torch.bool)
 
@@ -272,6 +284,7 @@ class ConvertToCocoDict(object):
             if not hasattr(record["instances"], "gt_masks"):
                 polygons = [np.array([[0.0, 0.0]])]
                 polygons_label = [self.semantic_classes - 1]  # dummy class
+                ## NEW
                 polygons_geom = [0]
             else:
                 polygons = [
@@ -279,15 +292,18 @@ class ConvertToCocoDict(object):
                     for inst in record["instances"].gt_masks.polygons
                 ]
                 polygons_label = [inst.item() for inst in record["instances"].gt_classes]
+                ## NEW
                 polygons_geom = record["instances"].gt_is_line.long().tolist()  # 1 = line, 0 = polygon
             record.update(
                 self._get_bilinear_interpolation_coeffs(
+                    ## NEW
                     polygons, polygons_label, self.add_cls_token, self.per_token_class, polygons_geom
                 )
             )
 
         return record
 
+    ## NEW
     def _get_bilinear_interpolation_coeffs(self, polygons, polygons_label, add_cls_token=False, per_token_class=False,
                                            polygons_geom=None):
         num_bins = self.tokenizer.num_bins
@@ -424,6 +440,7 @@ class ConvertToCocoDictWithOrder_plus(ConvertToCocoDict):
         self.start_noise_prob, self.start_noise_std = start_noise_prob, start_noise_std
         self.tokenizer = DiscreteTokenizer(add_cls=add_cls_token, **kwargs)
 
+    ## NEW
     def _get_bilinear_interpolation_coeffs(self, polygons, polygons_label, add_cls_token=False, per_token_class=False,
                                            polygons_geom=None):
         num_bins = self.tokenizer.num_bins
@@ -456,6 +473,7 @@ class ConvertToCocoDictWithOrder_plus(ConvertToCocoDict):
 
         polygons = [polygons[i] for i in combined_indices]
         polygons_label = [polygons_label[i] for i in combined_indices]
+        ## NEW
         polygons_geom = [polygons_geom[i] for i in combined_indices]
 
         # quantize polygons
@@ -526,20 +544,28 @@ class ConvertToCocoDictWithOrder_plus(ConvertToCocoDict):
         delta_y1 = self.tokenizer._padding(delta_y1, 0, dtype=torch.float32)
         delta_y2 = 1 - delta_y1
 
+        ## NEW
         # per-token geometry type, built with the per-token labels: 1 = line, 0 = polygon, -1 = <sep> / <eos> / padding
         target_geom = None
         if not per_token_class:
+            # not used
             target_polygon_labels = [polygons_label[i] for i in poly_indices]  # polygons_label[:count_polys]
             input_polygon_labels = torch.tensor(target_polygon_labels.copy(), dtype=torch.long)
         else:
+            ## NEW
             target_polygon_labels, target_geom = [], []
             for i in poly_indices:
                 poly, poly_label = quant_poly[i], polygons_label[i]
+                # need to repeat once per corner
                 target_polygon_labels.extend([poly_label] * len(poly))
                 target_polygon_labels.append(self.semantic_classes - 1)  # undefined class for <sep> and <eos> token
+                ## NEW
                 target_geom.extend([polygons_geom[i]] * len(poly))
                 target_geom.append(-1)  # no geometry for <sep> / <eos>
+            # add padding
             target_geom = torch.tensor(target_geom + [-1] * (self.tokenizer.seq_len - len(target_geom)), dtype=torch.long)
+            # undefined class + add polygon labels per token
+            # shift right for the input as opposed to target
             input_polygon_labels = torch.tensor(
                 [self.semantic_classes - 1] + target_polygon_labels.copy()[:-1], dtype=torch.long
             )  # right shift by one: <bos>, ..., <coord>
@@ -550,6 +576,7 @@ class ConvertToCocoDictWithOrder_plus(ConvertToCocoDict):
 
         target_polygon_labels = torch.tensor(target_polygon_labels, dtype=torch.long)
 
+        ## NEW
         out = {
             "delta_x1": delta_x1,
             "delta_x2": delta_x2,
@@ -565,6 +592,8 @@ class ConvertToCocoDictWithOrder_plus(ConvertToCocoDict):
             "target_polygon_labels": target_polygon_labels,
             "input_polygon_labels": input_polygon_labels,
         }
+        ## NEW
+        # add geometry types
         if target_geom is not None:
             out["target_geom"] = target_geom
         return out
@@ -573,6 +602,7 @@ class ConvertToCocoDictWithOrder_plus(ConvertToCocoDict):
 def make_poly_transforms(dataset_name, image_set, image_size=256, disable_image_transform=False):
 
     trans_list = []
+    ## NEW
     # set up padding for specific datasets
     if dataset_name in ["cubicasa", "waffle", "osm"] or (dataset_name == "r2g" and image_size != 512):
         trans_list = [ResizeAndPad((image_size, image_size), pad_value=255)]
@@ -643,6 +673,8 @@ def build(image_set, args):
             mask_format=getattr(args, "mask_format", "polygon"),
             converter_version=getattr(args, "converter_version", "v1"),
             random_drop_rate=getattr(args, "random_drop_rate", 0.0),
+            ## NEW
+            # additional arguments with default fallbacks
             row_tolerance=getattr(args, "row_tolerance", None),
             geom_classes=getattr(args, "geom_classes", False),
             start_noise_prob=getattr(args, "start_noise_prob", 0.0) if image_set == "train" else 0.0,

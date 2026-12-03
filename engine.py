@@ -34,6 +34,7 @@ from util.plot_utils import (
 )
 from util.poly_ops import pad_gt_polys
 
+## NEW
 # add specific helper for lines and per-label scoring
 from evaluations.line_eval import line_scores, label_scores
 
@@ -225,6 +226,7 @@ def evaluate(
     else:
         door_window_index = []
 
+    ## NEW
     if dataset_name == "osm":
         # always set to false
         wd_as_line = False
@@ -233,6 +235,7 @@ def evaluate(
     header = "Test:"
     model_obj = model if not hasattr(model, "module") else model.module
 
+    ## NEW
     # determine lines differently based on stage 1 or 2 output:
     # - Stage 1 with --geom_classes: the model predicts 0 = polygon, 1 = line, so "line" is class 1.
     # Stage 2: the model predicts 33 labels. Lines are several of those (street, path, highway)
@@ -316,6 +319,7 @@ def evaluate(
                 curr_opts.scene_id = "scene_0" + str(scene_ids[i])
                 curr_data_rw = S3DRW(curr_opts, mode="online_eval")
                 evaluator = Evaluator(curr_data_rw, curr_opts, disable_overlapping_filter=poly2seq)
+            ## NEW
             elif dataset_name in ["cubicasa", "r2g", "waffle", "osm"]:
                 evaluator = Evaluator_RPlan(disable_overlapping_filter=poly2seq, wd_as_line=wd_as_line)
 
@@ -358,6 +362,7 @@ def evaluate(
                 room_polys = [p for p, k in zip(room_polys, keep) if k]
                 room_types = [t for t, k in zip(room_types, keep) if k]
 
+            ## NEW
             if dataset_name == "osm" and semantic_rich:
                 # lines: buffered into thin polygons and scored on their own; the evaluator below gets polygons only
                 img = ds.coco.imgs[scene_ids[i]]  # band half-width: the build-time buffer at this image's scale
@@ -381,6 +386,7 @@ def evaluate(
                         window_door_lines=window_doors,
                         window_door_lines_types=window_doors_types,
                     )
+            ## NEW
             elif dataset_name in ["cubicasa", "r2g", "waffle", "osm"]:
                 if not semantic_rich:
                     quant_result_dict_scene = evaluator.evaluate_scene(
@@ -662,6 +668,7 @@ def evaluate_floor(
     per_token_sem_loss=False,
     iou_thres=0.5,
     wd_as_line=True,
+    ## NEW
     per_label=False, # new to handle per-label metrics
 ):
     """
@@ -712,6 +719,7 @@ def evaluate_floor(
     else:
         door_window_index = []
 
+    ## NEW
     if dataset_name == "osm":
         wd_as_line = False
         
@@ -729,6 +737,7 @@ def evaluate_floor(
     if not os.path.exists(output_dir):
         os.mkdir(output_dir)
 
+    ## NEW
     # handles lines differently based on stage 1 vs. stage 2
     ds = data_loader.dataset
     line_classes = {1} if getattr(ds, "geom_classes", False) else {
@@ -796,6 +805,7 @@ def evaluate_floor(
                 curr_opts.scene_id = "scene_0" + str(scene_ids[i])
                 curr_data_rw = S3DRW(curr_opts, mode="test")
                 evaluator = Evaluator(curr_data_rw, curr_opts, disable_overlapping_filter=poly2seq)
+            ## NEW
             elif dataset_name in ["cubicasa", "waffle", "r2g", "osm"]:
                 evaluator = Evaluator_RPlan(
                     disable_overlapping_filter=poly2seq, iou_thres=iou_thres, wd_as_line=wd_as_line
@@ -877,6 +887,7 @@ def evaluate_floor(
                         window_door_lines=window_doors,
                         window_door_lines_types=window_doors_types,
                     )
+            ## NEW
             elif dataset_name in ["cubicasa", "waffle", "r2g", "osm"]:
                 if not semantic_rich:
                     quant_result_dict_scene = evaluator.evaluate_scene(
@@ -948,13 +959,17 @@ def evaluate_floor(
             }
 
             if plot_pred:
+                ## NEW
                 # account for lines separately
                 pl = [np.array(p) for p, _ in pred_lines]
                 gl = [np.array(p) for p, _ in gt_lines]
                 # NOTE/TODO: lines are always drawn as matched
                 gt_floorplan_map = plot_floorplan_with_regions(
+                    ## NEW
                     gt_room_polys + gl, matching_labels=None if gt_mask is None else gt_mask + [True] * len(gl),
                     base_scale=image_size, scale=1024, is_line=[False] * len(gt_room_polys) + [True] * len(gl))
+                
+                ## NEW
                 floorplan_map = plot_floorplan_with_regions(
                     matched_polys + pl, matching_labels=None if pred_mask is None else pred_mask + [True] * len(pl),
                     base_scale=image_size, scale=1024, is_line=[False] * len(matched_polys) + [True] * len(pl))
@@ -976,6 +991,7 @@ def evaluate_floor(
 
                 if semantic_rich:
                     _, ID2CLASS_LABEL = get_dataset_class_labels(dataset_name)
+                    ## NEW
                     label_colors = osm_label_colors(get_dataset_class_labels("osm")[0]) if dataset_name == "osm" else None
                     # add lines to the shapes to be predicted
                     shapes = [[p, t, False] for p, t in zip(room_polys + window_doors, room_types + window_doors_types)]
@@ -1044,6 +1060,7 @@ def evaluate_floor(
                 cv2.imwrite(os.path.join(output_dir, "{}_gt.png".format(scene_ids[i])), gt_image)
 
             if plot_density:
+                ## NEW
                 pred_room_map = plot_density_map(samples[i], image_size, room_polys + pl,
                                                  list(pred_room_label_per_scene) + [t for _, t in pred_lines],
                                                  plot_text=False, is_line=[False] * len(room_polys) + [True] * len(pl))
@@ -1083,6 +1100,7 @@ def evaluate_floor(
     quant_result_dict = {k: float(np.nanmean([r[k] for r in scene_results])) for k in keys}
     quant_result_dict = compute_f1(quant_result_dict, metric_category)
 
+    ## NEW
     # add line results, only for labels that appear in images
     if line_results:
         # get all per-label metrics for the set of images in the sample

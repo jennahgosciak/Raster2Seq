@@ -43,7 +43,9 @@ class Raster2Seq(nn.Module):
         use_anchor=False,
         patch_size=1,
         freeze_anchor=False,
+        # not used
         inject_cls_embed=False,
+        ## NEW
         add_geom_head=False,
         label_geom=None,
         sem_attn=False,
@@ -169,10 +171,12 @@ class Raster2Seq(nn.Module):
 
         self.register_buffer("attention_mask", self._create_causal_attention_mask(seq_len))
 
-        # --add_geom_head: geometry head (polygon / line) + a learned bias on the label logits per geometry type
+        ## NEW
+        # --add_geom_head: geometry head (polygon / line) + a learned offset on the label logits per geometry type
         self.geom_embed = self.geom_bias = None
         if add_geom_head and semantic_classes > 0:
-            self.geom_embed = nn.Linear(hidden_dim, 2)
+            self.geom_embed = nn.Linear(hidden_dim, 2) # create hidden layer
+            # create constant offset based on geom type
             self.geom_bias = nn.Embedding(2, semantic_classes)
             nn.init.zeros_(self.geom_bias.weight)  # starts as the plain label head
 
@@ -199,8 +203,9 @@ class Raster2Seq(nn.Module):
         causal_mask = mask.masked_fill(mask == 1, float("-inf")).masked_fill(mask == 0, 0.0)
         return causal_mask
 
+    ## NEW
     def _room_logits(self, hs, target_geom=None, valid=None):
-        """With --add_geom_head, the label logits get a learned bias per geometry type (true type where
+        """With --add_geom_head, the label logits get a learned offset per geometry type (true type where
         target_geom >= 0, otherwise the predicted one). With --geom_mask, generation also rules out labels of
         the other geometry type. With --sem_attn, the semantic head reads hidden states refined by a bidirectional
         attention layer over the real tokens (`valid`). Returns (label logits, geometry logits)."""
@@ -216,10 +221,13 @@ class Raster2Seq(nn.Module):
         # use real values, otherwise predictions
         if target_geom is not None:
             geom = torch.where(target_geom >= 0, target_geom, geom)
-        # add the geometry bias
+        # add the geometry offset (look up whether 0 or 1 index based on geom type)
+        # just adds a constant offset term to the logits
         logits = self.room_class_embed(h_sem) + self.geom_bias(geom)
         # if using a geom mask
+        # target_geom is none only during inference
         if self.label_geom is not None and target_geom is None:  # generation only (see geom_mask help)
+            # masks out wrong labels
             wrong = (self.label_geom >= 0) & (self.label_geom != geom[..., None])
             # remove "wrong" class labels
             logits = logits.masked_fill(wrong, float("-inf"))
@@ -280,13 +288,18 @@ class Raster2Seq(nn.Module):
         outputs_class = inter_classes
         outputs_coord = inter_references
 
+        # token head + coordinate head
         out = {"pred_logits": outputs_class[-1], "pred_coords": outputs_coord[-1]}
 
         if self.room_class_embed is not None:
+            ## NEW
+            # these are the true geometries
             target_geom = None if seq_kwargs is None else seq_kwargs.get("target_geom")
             valid = None if seq_kwargs is None else seq_kwargs["mask"].bool()  # real tokens of the sequence
+            # augment the room logits with geom type if available
             out["pred_room_logits"], geom_logits = self._room_logits(hs[-1], target_geom, valid)
             if geom_logits is not None:
+                # add geom-specific logits too (if available/not None)
                 out["pred_geom_logits"] = geom_logits
 
         if self.aux_loss:
@@ -295,6 +308,7 @@ class Raster2Seq(nn.Module):
         return out
 
     def _prepare_sequences(self, b):
+        """Initialize sequences for inference: add BOS to beginning of sequences and set up positions"""
         prev_output_token_11 = [[self.tokenizer.bos] for _ in range(b)]
         prev_output_token_12 = [[self.tokenizer.bos] for _ in range(b)]
         prev_output_token_21 = [[self.tokenizer.bos] for _ in range(b)]
@@ -306,6 +320,7 @@ class Raster2Seq(nn.Module):
 
         gen_out = [[] for _ in range(b)]
 
+        #  not used
         if self.inject_cls_embed:
             input_polygon_labels = [[self.semantic_classes - 1] for _ in range(b)]
         else:
@@ -607,11 +622,15 @@ class Raster2Seq(nn.Module):
 
         # hack implementation of room label prediction, not compatible with auxiliary loss
         if self.room_class_embed is not None:
+            # hidden state for batch x token x hidden dimension
             hs = torch.cat(output_hs_list, dim=1)
             valid = torch.zeros(hs.shape[:2], dtype=torch.bool, device=hs.device)  # generated tokens up to <eos>
             for j, seq in enumerate(gen_out):
-                n = next((k + 1 for k, t in enumerate(seq) if not isinstance(t, list) and t == TokenType.eos.value), len(seq))
+                eos = TokenType.eos.value
+                n = seq.index(eos) + 1 if eos in seq else len(seq)
                 valid[j, :n] = True
+            ## NEW
+            # get room logits but also geom logits if available
             outputs_room_class, geom_logits = self._room_logits(hs, valid=valid)
             out = {
                 "pred_logits": all_cls_logits,
@@ -623,6 +642,7 @@ class Raster2Seq(nn.Module):
                 "enc_data": enc_data,
                 "anchors": query_embeds.detach(),
             }
+            ## NEW
             if geom_logits is not None:
                 out["pred_geom_logits"] = geom_logits
 
@@ -718,15 +738,19 @@ class SetCriterion(nn.Module):
         assert "pred_logits" in outputs
         src_logits = outputs["pred_logits"]
 
+        # 1: token type loss
         target_classes = targets["token_labels"].to(src_logits.device)
+        # only count token types that are corners in the loss
         mask = (target_classes != -1).bool()
         loss_ce = label_smoothed_nll_loss(
             src_logits[mask], target_classes[mask], epsilon=self.label_smoothing, reduction="mean"
         )
         losses = {"loss_ce": loss_ce}
 
+        # 2: semantic class loss
         if "pred_room_logits" in outputs:
             room_src_logits = outputs["pred_room_logits"]
+            # not used in practice
             if not self.per_token_sem_loss:
                 mask = target_classes == 3  # cls token
                 room_target_classes = targets["target_polygon_labels"].to(room_src_logits.device)
@@ -737,7 +761,9 @@ class SetCriterion(nn.Module):
                     reduction="mean",
                 )
             else:
+                # get target classes
                 room_target_classes = targets["target_polygon_labels"].to(room_src_logits.device)
+                # compute CE loss
                 loss_ce_room = label_smoothed_nll_loss(
                     room_src_logits[room_target_classes != -1],
                     room_target_classes[room_target_classes != -1],
@@ -747,10 +773,13 @@ class SetCriterion(nn.Module):
 
             losses = {"loss_ce": loss_ce, "loss_ce_room": loss_ce_room}
 
+        ## NEW
+        # new geometric only loss for geometric predictions
         if "pred_geom_logits" in outputs and "target_geom" in targets:
             geom_target = targets["target_geom"].to(src_logits.device)
+            # only lines = 1, polygons = 0
             keep = geom_target >= 0
-            losses["loss_ce_geom"] = F.cross_entropy(outputs["pred_geom_logits"][keep], geom_target[keep])
+            losses["loss_ce_geom"] = label_smoothed_nll_loss(outputs["pred_geom_logits"][keep], geom_target[keep], epsilon=self.label_smoothing, reduction="mean")
 
         return losses
 
@@ -918,6 +947,7 @@ class MLP(nn.Module):
         return x
 
 
+## NEW
 def label_geometry(dataset_root, semantic_classes):
     """Each label's geometry type from the training annotations: 1 = line, 0 = polygon, -1 = either / unseen.
     All -1 if the annotations aren't there (e.g. predict.py); the checkpoint's table is then loaded instead."""
@@ -925,7 +955,9 @@ def label_geometry(dataset_root, semantic_classes):
     kinds = collections.defaultdict(set)
     if os.path.exists(path):
         for a in json.load(open(path))["annotations"]:
+            # for each category ID add if it's a line (=1) or poygon (=0)
             kinds[a["category_id"]].add(int(a.get("geom_type") == "line"))
+        # set multiple or 0 types to -1
     return [next(iter(kinds[c])) if len(kinds[c]) == 1 else -1 for c in range(semantic_classes)]
 
 
@@ -952,8 +984,12 @@ def build(args, train=True, tokenizer=None):
         use_anchor=args.use_anchor,
         patch_size=[1, 2][args.image_size == 512],  # 1 for 256x256, 2 for 512x512
         freeze_anchor=getattr(args, "freeze_anchor", False),
+        # not used (should be removed)
         inject_cls_embed=getattr(args, "inject_cls_embed", False),
+        ## NEW
         add_geom_head=getattr(args, "add_geom_head", False),
+        # if label mask is specified
+        # pass in a list of geometry types per labels
         label_geom=label_geometry(args.dataset_root, args.semantic_classes) if getattr(args, "geom_mask", False) else None,
         sem_attn=getattr(args, "sem_attn", False),
     )
@@ -967,6 +1003,7 @@ def build(args, train=True, tokenizer=None):
         "loss_ce": args.cls_loss_coef,
         "loss_ce_room": args.room_cls_loss_coef,
         "loss_coords": args.coords_loss_coef,
+        ## NEW
         # new loss for geom classification only
         "loss_ce_geom": getattr(args, "geom_loss_coef", 1.0),
         "loss_start_repeat": getattr(args, "start_repeat_coef", 0.0),
