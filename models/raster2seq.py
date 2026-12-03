@@ -176,14 +176,14 @@ class Raster2Seq(nn.Module):
             self.geom_bias = nn.Embedding(2, semantic_classes)
             nn.init.zeros_(self.geom_bias.weight)  # starts as the plain label head
 
-        # --geom_mask: each label's geometry type (1 line, 0 polygon, -1 either); saved with the checkpoint
+        # geom_mask: each label's geometry type (1 line, 0 polygon, -1 either); saved with the checkpoint
         # get geometries associated with each label if geom_mask is set
         # not updated/weights aren't tracked
         use_mask = label_geom is not None and self.geom_embed is not None
         self.register_buffer("label_geom", torch.tensor(label_geom, dtype=torch.long) if use_mask else None)
 
-        # --sem_attn: a bidirectional attention layer over the whole sequence, used only by the semantic head
-        # (labels never feed back into generation, so they can look at later tokens and other shapes)
+        # sem_attn: a bidirectional attention layer over the whole sequence, used only by the semantic head
+        # (since labels are not inputs, this step allows the prediction to consider the sequence as a whole)
         self.sem_attn = None
         if sem_attn and semantic_classes > 0:
             self.sem_attn = nn.TransformerEncoderLayer(hidden_dim, nhead=8, dim_feedforward=4 * hidden_dim,
@@ -612,6 +612,7 @@ class Raster2Seq(nn.Module):
             for j, seq in enumerate(gen_out):
                 n = next((k + 1 for k, t in enumerate(seq) if not isinstance(t, list) and t == TokenType.eos.value), len(seq))
                 valid[j, :n] = True
+            # get semantic label logits and geom logits
             outputs_room_class, geom_logits = self._room_logits(hs, valid=valid)
             out = {
                 "pred_logits": all_cls_logits,

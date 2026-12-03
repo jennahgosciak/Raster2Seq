@@ -36,7 +36,7 @@ from util.eval_utils import compute_f1
 from util.plot_utils import osm_label_colors, plot_semantic_rich_floorplan_opencv
 
 
-def run_baseline(predict, file_name, name_to_id, image_size, skipped, gray=False):
+def run_baseline(predict, file_name, name_to_id, image_size, skipped, gray=False, tol=12, join_px=12):
     """Colour-threshold shapes for one crop, as (Nx2 points in the image_size frame, category_id).
     predict() runs on the original crop; points get the same resize + centred pad as ResizeAndPad."""
     arr = np.array(Image.open(file_name).convert("RGB"))
@@ -45,7 +45,7 @@ def run_baseline(predict, file_name, name_to_id, image_size, skipped, gray=False
     new_h, new_w = int(h * scale), int(w * scale)
     top, left = (image_size - new_h) // 2, (image_size - new_w) // 2
     out = []
-    for s in predict(arr, gray=gray):
+    for s in predict(arr, tol=tol, join_px=join_px, gray=gray):
         cid = name_to_id.get(s["label"])
         if cid is None:  # label the dataset vocabulary doesn't have
             skipped[s["label"]] += 1
@@ -68,6 +68,8 @@ def main():
     p.add_argument("--per_label", action="store_true", help="also report precision / recall per label")
     p.add_argument("--num_images", type=int, default=-1)
     p.add_argument("--out", default="baseline_results.json")
+    p.add_argument("--tol", type=int, default=12, help="baseline: max per-channel colour difference (0-255)")
+    p.add_argument("--join_px", type=int, default=12, help="baseline: gap (px) bridged when rejoining landuse across roads")
     p.add_argument("--gray", action="store_true", help="grayscale crops: the baseline matches grey levels")
     p.add_argument("--save_dir", default=None, help="also save per-image predictions, scores and plots here")
     a = p.parse_args()
@@ -111,7 +113,7 @@ def main():
         inst = rec["instances"]
         gt = [(g[0].reshape(-1, 2).astype(np.int32), int(c))  # as evaluate_floor
               for g, c in zip(inst.gt_masks.polygons, inst.gt_classes.tolist())]
-        preds = [(np.round(q).astype(np.int32), c) for q, c in run_baseline(predict, rec["file_name"], name_to_id, size, skipped, a.gray)]
+        preds = [(np.round(q).astype(np.int32), c) for q, c in run_baseline(predict, rec["file_name"], name_to_id, size, skipped, a.gray, a.tol, a.join_px)]
 
         # the same area filter on both sides, lines kept
         gt = [(q, c) for q, c in gt if _keep_condition(q, c, line_classes, OSM_MIN_POLY_AREA)]
