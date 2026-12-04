@@ -144,7 +144,7 @@ def main():
         r = evaluator.evaluate_scene(room_polys=[q for q, _ in pp], room_types=[c for _, c in pp],
                                      gt_polys=[q for q, _ in gp], gt_polys_types=[c for _, c in gp],
                                      img_size=(size, size))
-        _osm_results_specifications(r, [q for q, _ in pp], [q for q, _ in gp], scores, True)
+        _osm_results_specifications(r, [q for q, _ in pp], [q for q, _ in gp], lr, True)
         scene_results.append({k: v for k, v in r.items() if np.isscalar(v)})
 
         if a.save_dir:  # per-image outputs, saved
