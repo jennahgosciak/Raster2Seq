@@ -652,6 +652,69 @@ def bootstrap_ci(results, metrics, n=1000, seed=0):
     return out
 
 
+def summarize(scene_results, line_results, label_results, metric_category, dataset_name):
+    """Helper function to generate per-image scores
+    Per-image scores are used in results.txt and in sums.json).
+    This then averages over the images where each value exists, generates F1 from the averages,
+    and per-label results. It also produces 95% bootstrap intervals."""
+    # output a dictionary of just numerators for precision/recall and image counts
+    sums = {}
+    for k in scene_results[0]:
+        v = np.array([r[k] for r in scene_results], dtype=float)
+        # sum together for each category
+        sums[k] = [float(np.nansum(v)), int((~np.isnan(v)).sum())]
+
+    for r in line_results + label_results:
+        for k, v in r.items():
+            sums[k] = [sums.get(k, [0, 0])[0] + v, sums.get(k, [0, 0])[1] + 1]
+
+    # averaging over only images that have non-missing denominator for metric
+    # scene_results[0] -> just to get the right keys
+    keys = scene_results[0].keys()
+    quant_result_dict = {k: float(np.nanmean([r[k] for r in scene_results])) for k in keys}
+    quant_result_dict = compute_f1(quant_result_dict, metric_category)
+
+    # add line results, only for labels that appear in images
+    if line_results:
+        # get all per-label metrics for the set of images in the sample
+        # line_results is a list of all images with at least one GT line
+        # keys is the set of line metrics
+        keys = ["line_prec", "line_rec", "line_sem_prec", "line_sem_rec", "line_corner_prec", "line_corner_rec"]
+        # compute mean for each label across all images that have it
+        quant_result_dict.update({k: float(np.mean([r[k] for r in line_results if k in r])) for k in keys})
+        quant_result_dict = compute_f1(quant_result_dict, ["line", "line_sem", "line_corner"])
+
+    # add per-label results
+    # each label averaged over the images that contain it
+    if label_results:
+        names, _ = get_dataset_class_labels(dataset_name)
+        quant_result_dict["per_label"] = {}
+        # each label's precision / recall, averaged over the images that contain it
+        for c, name in names.items():
+            for m in ("prec", "rec"):
+                # collect metric across all images wehre it apperas
+                # label_results is a list of each image's results summary
+                values = [r[f"{m}_{c}"] for r in label_results if f"{m}_{c}" in r]
+                if values:  # skip labels that never appear
+                    quant_result_dict["per_label"][f"{m}_{name}"] = float(np.mean(values))
+                    print(f"{m}_{name:<20s} {np.mean(values):.3f}")
+        # 95% intervals per label
+        quant_result_dict["per_label_ci"] = {}
+        for c, name in names.items():
+            rows = [{f"x_{m}": r[f"{m}_{c}"] for m in ("prec", "rec") if f"{m}_{c}" in r} for r in label_results]
+            for stat, interval in bootstrap_ci([x for x in rows if x], ["x"]).items():
+                quant_result_dict["per_label_ci"][f"{stat[2:]}_{name}"] = interval
+
+    # ad 95% confidence intervals: boostrapping/sampling images with replacement
+    quant_result_dict["ci"] = {**bootstrap_ci(scene_results, metric_category),
+                               **bootstrap_ci(line_results, ["line", "line_sem", "line_corner"])}
+
+    # print quick summary
+    for k, (ci_low, ci_high) in quant_result_dict["ci"].items():
+        print(f"{k:<20s} {quant_result_dict.get(k, float('nan')):.3f}  [{ci_low:.3f}, {ci_high:.3f}]")
+    return quant_result_dict, sums
+
+
 def evaluate_floor(
     model,
     dataset_name,
@@ -1082,61 +1145,9 @@ def evaluate_floor(
                     cv2.imwrite(os.path.join(output_dir, "{}_pred_room_map.png".format(scene_ids[i])), pred_room_map)
                     cv2.imwrite(os.path.join(output_dir, "{}_gt_room_map.png".format(scene_ids[i])), gt_room_map)
 
-    # output a dictionary of just numerators for precision/recall and image counts
-    sums = {}
-    for k in scene_results[0]:
-        v = np.array([r[k] for r in scene_results], dtype=float)
-        sums[k] = [float(np.nansum(v)), int((~np.isnan(v)).sum())]
-
-    for r in line_results + label_results:
-        for k, v in r.items():
-            sums[k] = [sums.get(k, [0, 0])[0] + v, sums.get(k, [0, 0])[1] + 1]
+    quant_result_dict, sums = summarize(scene_results, line_results, label_results, metric_category, dataset_name)
     with open(os.path.join(output_dir, "sums.json"), "w") as file:
         file.write(json.dumps(sums))
-
-    # averaging over only images that have non-missing denominator for metric
-    # scene_results[0] -> just to get the right keys
-    keys = scene_results[0].keys()
-    quant_result_dict = {k: float(np.nanmean([r[k] for r in scene_results])) for k in keys}
-    quant_result_dict = compute_f1(quant_result_dict, metric_category)
-
-    ## NEW
-    # add line results, only for labels that appear in images
-    if line_results:
-        # get all per-label metrics for the set of images in the sample
-        # line_results is a list of all images with at least one GT line
-        # keys is the set of line metrics
-        keys = ["line_prec", "line_rec", "line_sem_prec", "line_sem_rec", "line_corner_prec", "line_corner_rec"]
-        # compute mean for each label across all images that have it
-        quant_result_dict.update({k: float(np.mean([r[k] for r in line_results if k in r])) for k in keys})
-        quant_result_dict = compute_f1(quant_result_dict, ["line", "line_sem", "line_corner"])
-
-    # add per-label results
-    # each label averaged over the images that contain it
-    if label_results:
-        names, _ = get_dataset_class_labels(dataset_name)
-        quant_result_dict["per_label"] = {}
-        # each label's precision / recall, averaged over the images that contain it
-        for c, name in names.items():
-            for m in ("prec", "rec"):
-                # collect metric across all images wehre it apperas
-                # label_results is a list of each image's results summary
-                values = [r[f"{m}_{c}"] for r in label_results if f"{m}_{c}" in r]
-                if values:  # skip labels that never appear
-                    quant_result_dict["per_label"][f"{m}_{name}"] = float(np.mean(values))
-                    print(f"{m}_{name:<20s} {np.mean(values):.3f}")
-        # 95% intervals per label
-        quant_result_dict["per_label_ci"] = {}
-        for c, name in names.items():
-            rows = [{f"x_{m}": r[f"{m}_{c}"] for m in ("prec", "rec") if f"{m}_{c}" in r} for r in label_results]
-            for stat, interval in bootstrap_ci([x for x in rows if x], ["x"]).items():
-                quant_result_dict["per_label_ci"][f"{stat[2:]}_{name}"] = interval
-
-    # 95% confidence intervals: images resampled with replacement (line metrics: images with lines)
-    quant_result_dict["ci"] = {**bootstrap_ci(scene_results, metric_category),
-                               **bootstrap_ci(line_results, ["line", "line_sem", "line_corner"])}
-    for k, (lo, hi) in quant_result_dict["ci"].items():
-        print(f"{k:<20s} {quant_result_dict.get(k, float('nan')):.3f}  [{lo:.3f}, {hi:.3f}]")
 
     print("*************************************************")
     print(quant_result_dict)
