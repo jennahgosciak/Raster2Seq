@@ -1255,6 +1255,9 @@ def generate(
             output_classes.append(room_types)
 
     out_dict = {"room": outputs, "labels": output_classes}
+    if poly2seq:
+        # save actual token sequence
+        out_dict["gen_out"] = pred_corners  
     return out_dict
 
 
