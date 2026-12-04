@@ -128,7 +128,7 @@ def main():
         pq, pc = [q for q, _ in preds], [c for _, c in preds]
         gq, gc = [q for q, _ in gt], [c for _, c in gt]
 
-        # lines: band half-width = the build-time buffer at this image's scale
+        # lines: buffer with radius scaled relative to build
         img = dataset.coco.imgs[rec["image_id"]]
         radius = LINE_BUFFER_PX * size / max(img["width"], img["height"])
         lr = line_scores(pq, pc, gq, gc, line_classes, (size, size), radius=radius, buffered=buffered)
