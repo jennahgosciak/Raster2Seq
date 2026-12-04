@@ -192,7 +192,7 @@ class Raster2Seq(nn.Module):
         if sem_attn and semantic_classes > 0:
             self.sem_attn = nn.TransformerEncoderLayer(hidden_dim, nhead=8, dim_feedforward=4 * hidden_dim,
                                                        dropout=0.1, batch_first=True)
-        # predict.py --save_sem_attn sets save_sem_attn; _room_logits then keeps the attention weights in last_sem_attn
+        # save semantic attnetion weights in last_sem_attn
         self.save_sem_attn = False
         self.last_sem_attn = None
 
@@ -214,7 +214,9 @@ class Raster2Seq(nn.Module):
         attention layer over the real tokens (`valid`). Returns (label logits, geometry logits)."""
         h_sem = hs if self.sem_attn is None else self.sem_attn(hs, src_key_padding_mask=~valid)
         if self.sem_attn is not None and self.save_sem_attn:
-            # same attention as inside sem_attn (post-norm, so its input is hs), averaged over heads: [B, L, L]
+            # get attention weights from transformer
+            # pass in args for self attention
+            # mask out invalid values, get the weights out and store
             _, w = self.sem_attn.self_attn(hs, hs, hs, key_padding_mask=~valid, need_weights=True)
             self.last_sem_attn = w.detach().cpu()
 

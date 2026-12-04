@@ -1245,7 +1245,8 @@ def generate(
 
     out_dict = {"room": outputs, "labels": output_classes}
     if poly2seq:
-        out_dict["gen_out"] = pred_corners  # raw token sequences (for predict.py --save_sem_attn)
+        # save actual token sequence
+        out_dict["gen_out"] = pred_corners  
     return out_dict
 
 

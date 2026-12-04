@@ -7,6 +7,12 @@ import random
 import cv2
 import numpy as np
 import torch
+import matplotlib
+
+import matplotlib.pyplot as plt
+from matplotlib.colors import LogNorm
+
+
 from PIL import Image
 from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm, trange
@@ -213,10 +219,9 @@ def get_args_parser():
     parser.add_argument("--plot_gt", default=False, type=bool, help="plot ground truth floorplan")
     parser.add_argument("--save_pred", action="store_true", help="save_pred")
     parser.add_argument("--save_sem_attn", action="store_true",
-                        help="with --sem_attn: save each image's semantic attention (<name>_sem_attn.npz) and a plot "
-                             "of what the largest shapes attend to (<name>_sem_attn.png)")
+                        help="save attention weights in last layer for further evaluation")
     parser.add_argument("--min_poly_area", type=float, default=OSM_MIN_POLY_AREA,
-                        help="osm: drop predicted polygons smaller than this (px^2); --line_classes are kept")
+                        help="osm: drop predicted polygons smaller than this (px^2); keep line classes")
     parser.add_argument("--line_classes", type=int, nargs="*", default=[],
                         help="osm: label ids that are lines (kept by the area filter, drawn as open lines)")
 
@@ -270,9 +275,8 @@ def get_image_paths_from_directory(directory_path):
     return paths
 
 
-def sem_attn_shapes(seq):
-    """Token positions and corners of each shape in a generated sequence (corners are [x, y] lists in 0-1,
-    shapes end at a separator; tokens after the first <eos> are padding)."""
+def _sem_attn_shapes(seq):
+    """Helper function to generate list of shapes"""
     shapes, idx, pts = [], [], []
     for k, t in enumerate(seq):
         if isinstance(t, list):
@@ -281,46 +285,46 @@ def sem_attn_shapes(seq):
         elif t == TokenType.eos.value:
             break
         elif t == TokenType.sep.value and idx:
+            # add to shape, start new list
             shapes.append((idx, np.array(pts)))
             idx, pts = [], []
     if idx:
+        # add if last shape doesn't have separator
+        # poss and pts
         shapes.append((idx, np.array(pts)))
     return shapes
 
+def _avg_attention_by_shape(w, shapes):
+    """Helper to get average attention across tokens per shape"""
+    S = np.zeros((len(shapes), len(shapes)))
+    for a, (idx_a, _) in enumerate(shapes):
+        for b, (idx_b, _) in enumerate(shapes):
+            # average attention from a's tokens to shape b
+            S[a, b] = w[np.ix_(idx_a, idx_b)].sum(1).mean()
+    return S
 
-def save_sem_attn(w, seq, img, image_size, prefix, n_query=6):
-    """Saves <prefix>_sem_attn.npz (token attention, shape-to-shape attention, shapes) and <prefix>_sem_attn.png:
-    for each of the n_query largest shapes (black outline), every shape coloured by how much its tokens attend to it."""
-    import matplotlib
+
+def save_sem_attn(w, seq, img, prefix):
+    """Saves the input image next to its token x token semantic attention (1 = uniform attention)."""
+    
     matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from matplotlib.collections import PolyCollection
+    
+    eos = TokenType.eos.value
+    n = seq.index(eos) + 1 if eos in seq else len(seq)               # real tokens, up to <eos>
+    seps = [k for k in range(n) if not isinstance(seq[k], list)]    # separators between shapes
 
-    shapes = sem_attn_shapes(seq)
-    if not shapes:
-        return
-    # shape-to-shape attention: mean over the query shape's tokens of the attention summed over the key shape's tokens
-    S = np.array([[w[np.ix_(qi, ki)].sum(1).mean() for ki, _ in shapes] for qi, _ in shapes])
-    pts = [p * image_size for _, p in shapes]
-    np.savez(prefix + "_sem_attn.npz", token_attn=w, shape_attn=S,
-             shape_tokens=np.array([np.array(i) for i, _ in shapes], dtype=object),
-             shape_points=np.array(pts, dtype=object))
+    fig, (ax_img, ax) = plt.subplots(1, 2, figsize=(11, 5))
+    ax_img.imshow(img.permute(1, 2, 0).cpu().numpy())
+    ax_img.set_title("input", fontsize=9)
+    ax_img.set_axis_off()
 
-    size = [np.ptp(p[:, 0]) * np.ptp(p[:, 1]) + np.hypot(*np.ptp(p, 0)) for p in pts]  # area + length, so lines count
-    queries = np.argsort(size)[::-1][:n_query]
-    base = img.permute(1, 2, 0).cpu().numpy()
-    fig, axes = plt.subplots(1, len(queries), figsize=(3.2 * len(queries), 3.4), squeeze=False)
-    for ax, q in zip(axes[0], queries):
-        ax.imshow(base, alpha=0.35)
-        polys = PolyCollection(pts, closed=True, cmap="viridis", alpha=0.75, linewidths=1.5)
-        polys.set_array(S[q])
-        polys.set_clim(0, S[q].max())
-        polys.set_facecolor("none")  # outlines only, coloured by attention (lines stay visible)
-        polys.set_edgecolor(plt.cm.viridis(S[q] / max(S[q].max(), 1e-9)))
-        ax.add_collection(polys)
-        ax.plot(*np.vstack([pts[q], pts[q][:1]]).T, color="black", lw=2.5)
-        ax.set_title(f"shape {q}: {S[q, q]:.0%} on itself", fontsize=9)
-        ax.set_axis_off()
+    im = ax.imshow(w[:n, :n] * n, cmap="plasma", norm=LogNorm(vmin=1, vmax=10))
+    for k in seps:
+        ax.axhline(k, color="white", lw=0.3)
+        ax.axvline(k, color="white", lw=0.3)
+    ax.set_xlabel("token (key)")
+    ax.set_ylabel("token (query)")
+    fig.colorbar(im, ax=ax)
     fig.tight_layout()
     fig.savefig(prefix + "_sem_attn.png", dpi=120)
     plt.close(fig)
@@ -397,8 +401,8 @@ def main(args):
     save_dir = os.path.join(args.output_dir, os.path.dirname(args.checkpoint).split("/")[-1])
     os.makedirs(save_dir, exist_ok=True)
     if args.save_sem_attn:
-        assert getattr(model, "sem_attn", None) is not None, "--save_sem_attn needs a model trained with --sem_attn"
-        model.save_sem_attn = True
+        assert getattr(model, "sem_attn", None) is not None, "Model must include --sem_attn"
+        model.save_sem_attn = True # generate/initialize model with this
 
     semantics_label_mapping = label_colors = None
     if args.dataset_name == "stru3d":
@@ -528,9 +532,10 @@ def main(args):
                 cv2.imwrite(os.path.join(save_dir, "{}.png".format(fn)), image)
             else:
                 print("Warning: image is empty, skipping save.")
-
+            
+            # Image with attention weights
             if args.save_sem_attn and model.last_sem_attn is not None:
-                save_sem_attn(model.last_sem_attn[j].numpy(), outputs["gen_out"][j], x[j], image_size,
+                save_sem_attn(model.last_sem_attn[j].numpy(), outputs["gen_out"][j], x[j],
                               os.path.join(save_dir, fn))
             
             if "refinement_list" in outputs:
