@@ -661,6 +661,7 @@ def summarize(scene_results, line_results, label_results, metric_category, datas
     sums = {}
     for k in scene_results[0]:
         v = np.array([r[k] for r in scene_results], dtype=float)
+        # sum together for each category
         sums[k] = [float(np.nansum(v)), int((~np.isnan(v)).sum())]
 
     for r in line_results + label_results:
@@ -704,12 +705,13 @@ def summarize(scene_results, line_results, label_results, metric_category, datas
             for stat, interval in bootstrap_ci([x for x in rows if x], ["x"]).items():
                 quant_result_dict["per_label_ci"][f"{stat[2:]}_{name}"] = interval
 
-    # 95% confidence intervals: images resampled with replacement (line metrics: images with lines)
+    # ad 95% confidence intervals: boostrapping/sampling images with replacement
     quant_result_dict["ci"] = {**bootstrap_ci(scene_results, metric_category),
                                **bootstrap_ci(line_results, ["line", "line_sem", "line_corner"])}
-    for k, (lo, hi) in quant_result_dict["ci"].items():
-        print(f"{k:<20s} {quant_result_dict.get(k, float('nan')):.3f}  [{lo:.3f}, {hi:.3f}]")
 
+    # print quick summary
+    for k, (ci_low, ci_high) in quant_result_dict["ci"].items():
+        print(f"{k:<20s} {quant_result_dict.get(k, float('nan')):.3f}  [{ci_low:.3f}, {ci_high:.3f}]")
     return quant_result_dict, sums
 
 

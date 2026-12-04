@@ -34,9 +34,11 @@ from evaluations.rplan_eval.Evaluator import Evaluator_RPlan
 from util.eval_utils import compute_f1
 from util.plot_utils import osm_label_colors, plot_semantic_rich_floorplan_opencv
 
+LINE_NAMES = {"highway", "street", "railway", "path", "waterway", "runway", "unknown_line"}
+
 
 def run_baseline(predict, file_name, name_to_id, image_size, skipped, gray=False, tol=12, join_px=12):
-    """color-threshold shapes for one crop, as (Nx2 points in the (e.g., 512px), category_id).
+    """Color-threshold shapes for one crop, as (Nx2 points in the (e.g., 512px), category_id).
     predict() runs on the original crop; points get the same resize + centred pad as ResizeAndPad."""
     arr = np.array(Image.open(file_name).convert("RGB"))
     h, w = arr.shape[:2]
@@ -67,15 +69,16 @@ def main():
     p.add_argument("--per_label", action="store_true", help="also report precision / recall per label")
     p.add_argument("--num_images", type=int, default=-1)
     p.add_argument("--out", default="baseline_results.json")
-    p.add_argument("--tol", type=int, default=12, help="baseline: max per-channel color difference (0-255)")
-    p.add_argument("--join_px", type=int, default=12, help="baseline: gap (px) bridged when rejoining landuse across roads")
-    p.add_argument("--gray", action="store_true", help="grayscale crops: the baseline matches grey levels")
+    p.add_argument("--tol", type=int, default=12, help="color tolerance for matching colors")
+    p.add_argument("--join_px", type=int, default=12, help="baseline: px gap between lines/polygons")
+    p.add_argument("--gray", action="store_true", help="denotes grayscale data")
     p.add_argument("--save_dir", default=None, help="also save per-image predictions, scores and plots here")
     a = p.parse_args()
 
     sys.path.insert(0, os.path.abspath(a.vrm_repo))
     from baselines.color_threshold import predict  # noqa: E402
 
+    # load annotations
     with open(os.path.join(a.dataset_root, "annotations", f"{a.eval_set}.json")) as f:
         cats = json.load(f)["categories"]
     name_to_id = {c["name"]: c["id"] for c in cats}
@@ -95,11 +98,13 @@ def main():
 
     # line labels and buffering, as in evaluate_floor
     anns = dataset.coco.dataset["annotations"]
+    # get line classes
     line_classes = {x["category_id"] for x in anns if x.get("source_geom_type", x.get("geom_type")) == "line"}
     buffered = any("source_geom_type" in x for x in anns)
     print(f"{len(cats)} labels, line classes: {sorted(line_classes)}, buffered lines: {buffered}")
 
     size = a.image_size
+    # all metrics from the evaluator
     metric_category = ["room", "corner", "angles", "room_sem", "all", "all_corner"]
     if a.save_dir:
         for sub in ("jsons", "result_jsons"):
@@ -113,6 +118,8 @@ def main():
         inst = rec["instances"]
         gt = [(g[0].reshape(-1, 2).astype(np.int32), int(c))  # as evaluate_floor
               for g, c in zip(inst.gt_masks.polygons, inst.gt_classes.tolist())]
+        # todo: make gt and preds rounding consistent
+        # but matches eval.py
         preds = [(np.round(q).astype(np.int32), c) for q, c in run_baseline(predict, rec["file_name"], name_to_id, size, skipped, a.gray, a.tol, a.join_px)]
 
         # the same area filter on both sides, lines kept
@@ -124,13 +131,14 @@ def main():
         # lines: band half-width = the build-time buffer at this image's scale
         img = dataset.coco.imgs[rec["image_id"]]
         radius = LINE_BUFFER_PX * size / max(img["width"], img["height"])
-        scores = line_scores(pq, pc, gq, gc, line_classes, (size, size), radius=radius, buffered=buffered)
-        if scores:
-            line_results.append(scores)
+        lr = line_scores(pq, pc, gq, gc, line_classes, (size, size), radius=radius, buffered=buffered)
+        if lr:
+            line_results.append(lr)
         if a.per_label:
-            label_results.append(label_scores(pq, pc, gq, gc, line_classes, (size, size), radius=radius, buffered=buffered))
+            ls = label_scores(pq, pc, gq, gc, line_classes, (size, size), radius=radius, buffered=buffered)
+            label_results.append(ls)
 
-        # polygons: everything that is not a line; then all_* and missing values, as in evaluate_floor
+        # Polygons: everything that is not a line.
         pp = [(q, c) for q, c in preds if c not in line_classes]
         gp = [(q, c) for q, c in gt if c not in line_classes]
         r = evaluator.evaluate_scene(room_polys=[q for q, _ in pp], room_types=[c for _, c in pp],
@@ -139,7 +147,7 @@ def main():
         _osm_results_specifications(r, [q for q, _ in pp], [q for q, _ in gp], scores, True)
         scene_results.append({k: v for k, v in r.items() if np.isscalar(v)})
 
-        if a.save_dir:  # per-image outputs, in eval.py's format
+        if a.save_dir:  # per-image outputs, saved
             sid = str(rec["image_id"]).zfill(5)
             with open(os.path.join(a.save_dir, "jsons", f"{sid}.json"), "w") as f:
                 json.dump([{"image_id": sid, "segmentation": q.astype(float).tolist(), "category_id": int(c), "id": k}
@@ -147,6 +155,7 @@ def main():
             with open(os.path.join(a.save_dir, "result_jsons", f"{sid}.json"), "w") as f:
                 json.dump(compute_f1(dict(scene_results[-1]), metric_category), f)
             for name, shapes in (("pred", preds), ("gt", gt)):
+                # predicted and ground truth images?
                 plot_semantic_rich_floorplan_opencv(
                     [[q, c, c in line_classes] for q, c in shapes],
                     os.path.join(a.save_dir, f"{rec['image_id']}_{name}_floorplan_sem.png"),
@@ -160,8 +169,10 @@ def main():
         print(f"predicted labels not in the dataset (skipped): {dict(skipped)}")
     res, _ = summarize(scene_results, line_results, label_results, metric_category, "osm")
     res["num_images"] = n_images
+    res["settings"] = vars(a)
+    # output same format
     with open(a.out, "w") as f:
-        json.dump(res, f)  # same format as eval.py's results.txt
+        json.dump(res, f, indent=2)
     print(f"saved {a.out}")
 
 
