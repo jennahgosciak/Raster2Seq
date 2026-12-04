@@ -1,10 +1,9 @@
-"""Score the color-threshold baseline with Raster2Seq's own loader and exactly the scoring of eval.py
-(engine.evaluate_floor) for OSM, so its results are directly comparable with the model's:
-  - ground truth from build_dataset (resize/pad to --image_size, seq_len truncation, as in training / eval.py)
-  - the same area filter on true and predicted shapes (engine._keep_condition, engine.OSM_MIN_POLY_AREA; lines kept)
-  - lines (labels with line annotations) scored with line_scores, buffered by engine.LINE_BUFFER_PX scaled per image
-  - polygon metrics on non-line shapes, missing where undefined, plus the combined all_* metrics
-    (engine._osm_results_specifications)
+"""Score the color-threshold baseline with Raster2Seq's own loader and metrics,
+using the same rules as engine.py (engine.evaluate_floor) for OSM, so all the evaluation results are comparable.
+  - ground truth from build_dataset (resize/pad to image size, seq_len truncation, as in training)
+  - predicted polygons with the same minimum area filter (engine._keep_condition, engine.OSM_MIN_POLY_AREA; lines kept)
+  - line metrics (line_*) from evaluations/line_eval.py, lines buffered --line_radius px
+  - polygon metrics (room_*, corner_*, angles_*) on non-line shapes only
   - averages, F1, per-label results and 95% bootstrap intervals from engine.summarize; output in the
     same format as eval.py's results.txt
 
